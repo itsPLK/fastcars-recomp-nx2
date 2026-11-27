@@ -62,7 +62,8 @@ REXCVAR_DEFINE_BOOL(fastcars_global_lock_fast, true, "FASTCARS",
 // "interrupts off" only kept the current core from being preempted - the other five hardware
 // threads ran on - so guest code cannot depend on it for exclusion between threads. Without it the
 // game's atomics stop serialising against each other and against the HLE kernel, which takes the
-// same mutex for its object table.
+// same mutex for its object table. The one pair split over two functions (a pool's free list, where
+// a compare-and-swap alone allows ABA) takes a lock of its own: pool_list_lock.cpp.
 #if defined(__SWITCH__)
 #define FASTCARS_GLOBAL_LOCK_OFF_DEFAULT true  // measured there: main thread lock waits 23% -> 14%
 #else

@@ -41,6 +41,9 @@ add_library(fastcars_host OBJECT
     ${FASTCARS}/src/game_bridge.cpp
     ${FASTCARS}/src/crash_handler.cpp
     ${FASTCARS}/src/cutscene_audio_fix.cpp
+    ${FASTCARS}/src/crash_guards.cpp
+    ${FASTCARS}/src/pool_list_lock.cpp
+    ${FASTCARS}/src/script_timer_fix.cpp
     ${FASTCARS}/src/frame_limit.cpp
     ${FASTCARS}/src/switch2_clocks.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/splash.cpp

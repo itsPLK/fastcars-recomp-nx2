@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b3199ceb..3975d997 100644
+index b3199ceb..4ad7db43 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.25)
@@ -123,6 +123,18 @@ index 00000000..e206093c
 +};
 +
 +}  // namespace rex::audio::switch2
+diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
+index 90eabaa7..117bdbb2 100644
+--- a/include/rex/audio/xma/context.h
++++ b/include/rex/audio/xma/context.h
+@@ -206,6 +206,7 @@ class XmaContext {
+ 
+   int Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr);
+   bool Work();
++  bool FlushCarry(const XMA_CONTEXT_DATA& data);
+ 
+   void Enable();
+   bool Block(bool poll);
 diff --git a/include/rex/codegen/config.h b/include/rex/codegen/config.h
 index 8200139a..797d799f 100644
 --- a/include/rex/codegen/config.h
@@ -457,7 +469,7 @@ index cc92f76c..bcc3abc4 100644
  }
  
 diff --git a/include/rex/system/util/object_table.h b/include/rex/system/util/object_table.h
-index df9bad43..c31ca24c 100644
+index df9bad43..4c7aa1fe 100644
 --- a/include/rex/system/util/object_table.h
 +++ b/include/rex/system/util/object_table.h
 @@ -18,6 +18,8 @@
@@ -513,7 +525,7 @@ index 6063f3cc..d8bc1f88 100644
      X_FILE_DIRECTORY_INFORMATION* right;
      do {
 diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
-index 0c39a420..97363909 100644
+index 0c39a420..a65d9f67 100644
 --- a/include/rex/system/xmemory.h
 +++ b/include/rex/system/xmemory.h
 @@ -38,8 +38,32 @@ namespace rex::memory::detail {
@@ -618,7 +630,7 @@ index 2f6123f0..bfda8320 100644
    ucontext_t context_{};
 diff --git a/include/rex/ui/window_switch2.h b/include/rex/ui/window_switch2.h
 new file mode 100644
-index 00000000..3f10f687
+index 00000000..1b6a51d8
 --- /dev/null
 +++ b/include/rex/ui/window_switch2.h
 @@ -0,0 +1,47 @@
@@ -1148,6 +1160,151 @@ index 00000000..404785b9
 +}
 +
 +}  // namespace rex::audio::switch2
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index 7cc8b9ea..14c0c285 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -59,6 +59,11 @@ REXCVAR_DEFINE_INT32(xma_fresh_contexts, 3, "Audio",
+                      "tables on the audio thread); 0 = reopen in place");
+ REXCVAR_DEFINE_BOOL(xma_trace, false, "Audio", "Log loud decoded XMA frames and starved-input resets");
+ REXCVAR_DEFINE_STRING(xma_dump_raw, "", "Audio", "Write every decoded XMA frame (with context and rate) to this file");
++REXCVAR_DEFINE_BOOL(xma_flush_tail, true, "Audio",
++                    "When a context is kicked with no input left, deliver the last decoded frame's tail held "
++                    "back for realignment (it waits for the next frame otherwise). The game's stream channels "
++                    "count every sample of a block before playing the next; without it a cutscene channel "
++                    "stopped 384 samples short and the dialogue stopped after the first block");
+ REXCVAR_DEFINE_BOOL(xma_starved_reset, true, "Audio",
+                     "Reset output write_offset to read_offset when a context runs out of input");
+ 
+@@ -240,15 +245,31 @@ bool XmaContext::Work() {
+   }
+ 
+   memory::RingBuffer output_rb = PrepareOutputRingBuffer(&data);
++  const uint32_t ring_start_write = output_rb.write_offset();
++
++  const bool flushed = !data.IsAnyInputBufferValid() && FlushCarry(data);
+ 
+   // Consume-only context: no input, just drain remaining subframes.
+   if (data.IsConsumeOnlyContext()) {
+     if (current_frame_remaining_subframes_ == 0) {
+       return true;
+     }
++    // Room for this part of the frame (plus the padding after its last part); otherwise wait for
++    // the game to read and kick again. Writing past the read offset made write == read, which the
++    // game's XMAPlayback reads as "nothing decoded" (output valid set): it lost the whole ring.
++    {
++      const int32_t sdc = std::max<int32_t>(1, data.subframe_decode_count);
++      const int32_t part = std::min<int32_t>(current_frame_remaining_subframes_, sdc);
++      const int32_t need = part + data.output_buffer_padding;
++      if (data.output_buffer_block_count != 0 && remaining_subframe_blocks_in_output_buffer_ < need) {
++        StoreContextMerged(data, initial_data, context_ptr);
++        return true;
++      }
++    }
+     Consume(&output_rb, &data);
+     data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
+-    if (output_rb.empty()) {
++    if (data.output_buffer_block_count != 0 && output_rb.empty() &&
++        data.output_buffer_write_offset != initial_data.output_buffer_write_offset) {
+       data.output_buffer_valid = 0;
+     }
+     StoreContextMerged(data, initial_data, context_ptr);
+@@ -289,7 +310,7 @@ bool XmaContext::Work() {
+     }
+   }
+ 
+-  if (initial_data.IsAnyInputBufferValid()) {
++  if (initial_data.IsAnyInputBufferValid() || flushed || output_rb.write_offset() != ring_start_write) {
+     data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
+   } else if (REXCVAR_GET(xma_starved_reset) &&
+              data.output_buffer_write_offset != data.output_buffer_read_offset) {
+@@ -301,8 +322,11 @@ bool XmaContext::Work() {
+     data.output_buffer_valid = 0;
+   }
+ 
+-  // Output buffer full.
+-  if (remaining_subframe_blocks_in_output_buffer_ == 0 && output_rb.empty()) {
++  // Output buffer full: this pass filled it (write caught up with read). Not for a buffer the game
++  // has not sized yet (0 blocks reads as "no space, empty": the context was marked full before the
++  // game finished setting it up and never decoded again; cutscene streams went silent).
++  if (data.output_buffer_block_count != 0 && remaining_subframe_blocks_in_output_buffer_ == 0 &&
++      output_rb.empty()) {
+     data.output_buffer_valid = 0;
+   }
+ 
+@@ -388,6 +412,25 @@ void XmaContext::Release() {
+   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+ }
+ 
++// The decoder's output lags the bitstream by kDecoderStartPadding samples: each frame's last part
++// is carried until the next frame is decoded. With no input left, emit it now (the rest of that
++// frame, the codec's overlap tail, as silence) so the block's sample count is complete. A later
++// refill starts a fresh carry, so the stream stays sample-aligned either way.
++bool XmaContext::FlushCarry(const XMA_CONTEXT_DATA& data) {
++  if (!REXCVAR_GET(xma_flush_tail) || !carry_valid_ || current_frame_remaining_subframes_ != 0) return false;
++  const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data.is_stereo;
++  const size_t carry_bytes = (kBytesPerFrameChannel << data.is_stereo) - pad_bytes;
++  std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
++  std::memset(raw_frame_.data() + carry_bytes, 0, pad_bytes);
++  current_frame_remaining_subframes_ = 4 << data.is_stereo;
++  loop_frame_output_limit_ = pending_output_limit_;
++  current_frame_remaining_subframes_ -= std::min(pending_start_skip_, current_frame_remaining_subframes_);
++  pending_output_limit_ = 0;
++  pending_start_skip_ = 0;
++  carry_valid_ = false;
++  return true;
++}
++
+ void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
+   if (data->current_buffer == 0) {
+     data->input_buffer_0_valid = 0;
+@@ -576,10 +619,27 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
+     fresh.output_buffer_valid = 0;
+   }
+ 
+-  fresh.input_buffer_read_offset = data.input_buffer_read_offset;
++  // The game may seek (write the input read offset / current buffer) while a decode pass runs on
++  // the worker thread: its value wins, and the decoder drops the frame state of the old position.
++  // Writing the pass's offset back over it undid the seek: one channel of a cutscene track stayed
++  // at the block start while its siblings were seeked, and the track stalled.
++  const bool game_seeked = fresh.input_buffer_read_offset != initial_data.input_buffer_read_offset ||
++                           fresh.current_buffer != initial_data.current_buffer;
++  if (!game_seeked) {
++    fresh.input_buffer_read_offset = data.input_buffer_read_offset;
++    fresh.current_buffer = data.current_buffer;
++  } else {
++    current_frame_remaining_subframes_ = 0;
++    carry_valid_ = false;
++  }
+   fresh.error_status = data.error_status;
+-  fresh.current_buffer = data.current_buffer;
+-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
++  // The output read offset is the game's: it advances it as it plays the decoded audio, also while
++  // a decode pass runs. Writing back the pass's snapshot undid that progress (a stream context sat
++  // at write 4 / read 0, the game waiting for audio it had already taken: cutscene dialogue
++  // stopped after the first block). Only a starved reset (which moves the write offset) touches it.
++  if (data.output_buffer_read_offset != initial_data.output_buffer_read_offset) {
++    fresh.output_buffer_read_offset = data.output_buffer_read_offset;
++  }
+ 
+   fresh.Store(context_ptr);
+ }
+diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
+index a0a178df..f8e8c3bf 100644
+--- a/src/audio/xma_decoder.cpp
++++ b/src/audio/xma_decoder.cpp
+@@ -299,9 +299,8 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+       if (kicked_value & 1) {
+         uint32_t context_id = base_context_id + i;
+         auto& context = contexts_[context_id];
+-        if (context.Work()) {
+-          context.SignalWorkDone();
+-        }
++        context.Work();
++        context.SignalWorkDone();  // a kick always completes (Work may report no progress)
+       }
+     }
+     work_event_->Set();
 diff --git a/src/codegen/builders/builder_context.h b/src/codegen/builders/builder_context.h
 index 33ac6d0b..d07751ba 100644
 --- a/src/codegen/builders/builder_context.h
@@ -1366,7 +1523,7 @@ index 5da54a0d..8bbe37aa 100644
        if (fcfg.size && fcfg.end) {
          REXCODEGEN_ERROR("Function 0x{:08X}: cannot specify both 'size' and 'end'", address);
 diff --git a/src/codegen/function_graph.cpp b/src/codegen/function_graph.cpp
-index fc918bb2..6480c127 100644
+index fc918bb2..f25e98a7 100644
 --- a/src/codegen/function_graph.cpp
 +++ b/src/codegen/function_graph.cpp
 @@ -15,6 +15,8 @@
@@ -2102,7 +2259,7 @@ index ff8bff10..6248dab4 100644
        // Exception handled.
 diff --git a/src/core/exception_handler_switch2.cpp b/src/core/exception_handler_switch2.cpp
 new file mode 100644
-index 00000000..6e780acb
+index 00000000..ce6ba9d7
 --- /dev/null
 +++ b/src/core/exception_handler_switch2.cpp
 @@ -0,0 +1,186 @@
@@ -2381,7 +2538,7 @@ index c5a41999..55759273 100644
 -#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC
 +#endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_SWITCH2
 diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
-index 7a6cf2e4..733ca93d 100644
+index 7a6cf2e4..a1ba44a1 100644
 --- a/src/core/filesystem_posix.cpp
 +++ b/src/core/filesystem_posix.cpp
 @@ -24,20 +24,32 @@
@@ -3163,7 +3320,7 @@ index fd06c662..786219c3 100644
    return value;
  }
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 4f692bc6..0eb48d0e 100644
+index ccda0027..fdd6925e 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -9,10 +9,11 @@
@@ -3995,7 +4152,7 @@ index 0d8f8af0..d899832c 100644
  
  set_target_properties(rexgpu-xenos PROPERTIES
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
-index 7b670a68..7989799a 100644
+index 0f9d2181..e0fef411 100644
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
 @@ -19,8 +19,16 @@
@@ -4043,7 +4200,7 @@ index 7b670a68..7989799a 100644
    return reinterpret_cast<SkipRenderingGpuWaitersHook>(dlsym(RTLD_DEFAULT, "rex_skip_rendering_gpu_waiters"));
  #endif
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 0a6a9090..4bf28641 100644
+index a4fc34a2..86b4f99e 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -22,7 +22,12 @@
@@ -4867,7 +5024,7 @@ index 2d13ac89..5dfc9823 100644
  #endif
  
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index 77bce256..5e7492b7 100644
+index 77bce256..d48486ca 100644
 --- a/src/system/xthread.cpp
 +++ b/src/system/xthread.cpp
 @@ -1025,7 +1025,11 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
@@ -4935,7 +5092,7 @@ index adff0de3..3d7173ae 100644
  target_link_libraries(rexui PRIVATE utf8cpp)
  
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b112566f..ad077a60 100644
+index 6a9e1e04..8c8bfe11 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -26,7 +26,11 @@
@@ -5225,7 +5382,7 @@ index 00000000..7041b314
 +}  // namespace rex::ui
 diff --git a/src/ui/windowed_app_main_switch2.cpp b/src/ui/windowed_app_main_switch2.cpp
 new file mode 100644
-index 00000000..b7cb02e7
+index 00000000..876c290f
 --- /dev/null
 +++ b/src/ui/windowed_app_main_switch2.cpp
 @@ -0,0 +1,139 @@

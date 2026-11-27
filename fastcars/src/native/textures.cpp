@@ -11,6 +11,11 @@
 #include <rex/kernel.h>
 #include <rex/system.h>
 
+// memcpy reads: xxHash's default for GCC/clang loads through an aligned(1) typedef that is not
+// may_alias, and inlined next to the stores that fill a key (Hash(&key, sizeof(key))) the
+// compiler may move those stores past the hash (Apple clang did: clear pipelines of the wrong
+// format). A plain load on arm64 either way.
+#define XXH_FORCE_MEMORY_ACCESS 0
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
