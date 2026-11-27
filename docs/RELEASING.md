@@ -23,7 +23,8 @@ publisher or its studio (see AGENTS.md).
 2. **On a branch** `release-vX.Y.Z` from `main`:
    - set `VERSION`;
    - add the release's section at the top of `CHANGELOG.md`: what players notice, in plain words,
-     with known issues;
+     with known issues (features land under "Upcoming" as they reach `main`: rename it to the
+     version and drop its "Not released yet" line);
    - commit, and land it on `main` as one commit ("Release vX.Y.Z").
 3. **Test the release build:** run the installer from a clean clone (or the GitHub zip of `main`)
    once on a fresh work folder and once as an update over the console's install. The homebrew menu

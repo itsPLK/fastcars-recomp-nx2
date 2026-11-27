@@ -138,7 +138,6 @@ settings; a setting you never changed follows the new version's default.
 
 ## Known issues
 
-- Cutscenes sometimes freeze for a moment or play without speech.
 - Generated frames (frame generation) are made from motion vectors: fast edges can show slight
   artefacts, and the car's shadow can shimmer a little.
 
