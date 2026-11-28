@@ -3,9 +3,7 @@
 Each release is a tag on `main`; the installer (`python3 fastcars.py`) lists them and builds the
 one you choose from your own discs. Versions with a suffix (`-rc1`, `-beta.2`) are test versions.
 
-## Upcoming
-
-Not released yet: on `main`, for the next version.
+## v1.2.0
 
 - **Cutscenes play through:** they no longer freeze for a moment or lose their speech, and the
   scene after the car crashes through the dealership window goes on to the fight instead of
