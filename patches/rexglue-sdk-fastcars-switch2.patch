@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b3199ceb..4ad7db43 100644
+index b3199ceb..3c6c00ff 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.25)
@@ -55,7 +55,21 @@ index b3199ceb..4ad7db43 100644
      if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
          set(REX_PLATFORM "win-amd64")
      elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
-@@ -268,7 +298,7 @@ add_subdirectory(src/system)
+@@ -193,9 +223,12 @@ add_compile_definitions(REXGLUE_BUILD_CONFIG="$<CONFIG>")
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rex_pch.cmake)
+ 
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rex_version.cmake)
++# The SDK's own tags (as a subproject, CMAKE_SOURCE_DIR is the parent project, whose tags are not
++# the SDK's: v1.1.1 there failed the floor check below).
+ rex_resolve_version(REXGLUE_FULL_VERSION
+     FLOOR_MAJOR ${PROJECT_VERSION_MAJOR}
+-    FLOOR_MINOR ${PROJECT_VERSION_MINOR})
++    FLOOR_MINOR ${PROJECT_VERSION_MINOR}
++    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+ 
+ # Strip the -id trailer (if any) for the numeric-only version.
+ string(REGEX REPLACE "-.*$" "" REXGLUE_NUMERIC_VERSION "${REXGLUE_FULL_VERSION}")
+@@ -268,7 +301,7 @@ add_subdirectory(src/system)
  add_subdirectory(src/kernel)
  add_subdirectory(src/codegen)
  # The codegen tool runs on the build host only; an iOS build is runtime libraries alone.
@@ -64,7 +78,7 @@ index b3199ceb..4ad7db43 100644
      add_subdirectory(src/rexglue)
  endif()
  
-@@ -296,7 +326,9 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
+@@ -296,7 +329,9 @@ message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
  message(STATUS "===========================================")
  
  # SDK install/export rules (skipped when consumed as a subdirectory)
@@ -582,6 +596,22 @@ index 0c39a420..a65d9f67 100644
    }
  
    // Base address of physical memory in the host address space.
+diff --git a/include/rex/system/xobject.h b/include/rex/system/xobject.h
+index a9bf21f6..ea9bb291 100644
+--- a/include/rex/system/xobject.h
++++ b/include/rex/system/xobject.h
+@@ -224,8 +224,10 @@ class XObject {
+ 
+   // Stash native pointer into X_DISPATCH_HEADER
+   static void StashHandle(X_DISPATCH_HEADER* header, uint32_t handle) {
+-    header->wait_list_flink = kXObjSignature;
++    // Handle first, then the signature: GetNativeObject reads them without the global lock.
+     header->wait_list_blink = handle;
++    std::atomic_thread_fence(std::memory_order_release);
++    header->wait_list_flink = kXObjSignature;
+   }
+ 
+   static uint32_t TimeoutTicksToMs(int64_t timeout_ticks);
 diff --git a/include/rex/thread.h b/include/rex/thread.h
 index 30b207dd..28638fbe 100644
 --- a/include/rex/thread.h
@@ -1290,10 +1320,20 @@ index 7cc8b9ea..14c0c285 100644
    fresh.Store(context_ptr);
  }
 diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
-index a0a178df..f8e8c3bf 100644
+index a0a178df..2a1f1202 100644
 --- a/src/audio/xma_decoder.cpp
 +++ b/src/audio/xma_decoder.cpp
-@@ -299,9 +299,8 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+@@ -27,6 +27,9 @@ extern "C" {
+ }  // extern "C"
+ 
+ REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debug and above)");
++REXCVAR_DEFINE_BOOL(xma_kick_wakes_worker, false, "Audio",
++                    "A context kick also wakes the XMA worker thread although the kick decodes inline "
++                    "(the old behaviour; live)");
+ 
+ // As with normal Microsoft, there are like twelve different ways to access
+ // the audio APIs. Early games use XMA*() methods almost exclusively to touch
+@@ -299,12 +302,14 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
        if (kicked_value & 1) {
          uint32_t context_id = base_context_id + i;
          auto& context = contexts_[context_id];
@@ -1304,7 +1344,14 @@ index a0a178df..f8e8c3bf 100644
 +        context.SignalWorkDone();  // a kick always completes (Work may report no progress)
        }
      }
-     work_event_->Set();
+-    work_event_->Set();
++    // The kicked contexts were just decoded here and are no longer enabled (only a kick enables
++    // one): waking the worker only made it sweep all the contexts for nothing (a phone: ~3,700
++    // wakeups a second, 10% of a core, and 10% of the audio thread spent in the wake call).
++    if (REXCVAR_GET(xma_kick_wakes_worker)) work_event_->Set();
+   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
+     // Context lock command.
+     // This requests a lock by flagging the context.
 diff --git a/src/codegen/builders/builder_context.h b/src/codegen/builders/builder_context.h
 index 33ac6d0b..d07751ba 100644
 --- a/src/codegen/builders/builder_context.h
@@ -3320,7 +3367,7 @@ index fd06c662..786219c3 100644
    return value;
  }
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index ccda0027..fdd6925e 100644
+index ccda0027..fea8f7e4 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -9,10 +9,11 @@
@@ -3354,7 +3401,7 @@ index ccda0027..fdd6925e 100644
  #include <sys/time.h>
  #include <sys/types.h>
  #include <unistd.h>
-@@ -65,8 +76,207 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+@@ -65,8 +76,215 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
  #define REX_HAS_SIGEV_THREAD_ID 0
  #endif
  
@@ -3366,6 +3413,14 @@ index ccda0027..fdd6925e 100644
 +  __asm__ volatile("");
 +}
 +#endif
++
++// Alertable waits with a timeout cut the time left to whole milliseconds, and 0 means "do not
++// block": the last partial millisecond of every such wait, and all of a 1 ms wait, was a busy
++// loop on the clock. Switch 2 profile: the GPU command thread (1 ms alertable waits) spent ~30% of
++// a core in steady_clock::now, its mutex and clock_gettime.
++REXCVAR_DEFINE_BOOL(posix_alertable_sleep, true, "Kernel",
++                    "Alertable waits sleep through the last partial millisecond of a timeout instead "
++                    "of spinning on the clock (live)");
 +
  namespace rex::thread {
  
@@ -3562,7 +3617,7 @@ index ccda0027..fdd6925e 100644
  #if REX_PLATFORM_ANDROID
  // The port targets API 30+, where Bionic has pthread_getname_np (API 26+), so the pre-26 name
  // fallback below is never taken.
-@@ -101,6 +311,11 @@ enum class SignalType {
+@@ -101,6 +319,11 @@ enum class SignalType {
    k_Count
  };
  
@@ -3574,7 +3629,7 @@ index ccda0027..fdd6925e 100644
  int GetSystemSignal(SignalType num) {
  #if defined(__APPLE__)
    // macOS has no realtime signals (SIGRTMIN..SIGRTMAX); map the runtime's
-@@ -156,6 +371,7 @@ void install_signal_handler(SignalType type) {
+@@ -156,6 +379,7 @@ void install_signal_handler(SignalType type) {
      signal_handler_installed[static_cast<size_t>(type)] = false;
    }
  }
@@ -3582,7 +3637,7 @@ index ccda0027..fdd6925e 100644
  
  // TODO(dougvj)
  void EnableAffinityConfiguration() {}
-@@ -163,7 +379,11 @@ void EnableAffinityConfiguration() {}
+@@ -163,7 +387,11 @@ void EnableAffinityConfiguration() {}
  // uint64_t ticks() { return mach_absolute_time(); }
  
  uint32_t current_thread_system_id() {
@@ -3595,7 +3650,7 @@ index ccda0027..fdd6925e 100644
    return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
  #else
    return static_cast<uint32_t>(syscall(SYS_gettid));
-@@ -259,13 +479,20 @@ static sem_t* RexCreateAnonymousSemaphore() {
+@@ -259,13 +487,20 @@ static sem_t* RexCreateAnonymousSemaphore() {
  // (the game's threads do this every frame). Every signal now bumps this word and wakes the
  // multi-waiters through a futex; they recheck at once. The 1 ms poll stays as the upper bound,
  // so a signal path that does not notify is never worse than before.
@@ -3618,7 +3673,7 @@ index ccda0027..fdd6925e 100644
  }
  #else
  static inline void NotifyAllMultiWaiters() {}
-@@ -299,7 +526,54 @@ class PosixConditionBase {
+@@ -299,7 +534,54 @@ class PosixConditionBase {
    virtual ~PosixConditionBase() = default;
    virtual bool Signal() = 0;
  
@@ -3673,7 +3728,7 @@ index ccda0027..fdd6925e 100644
      bool executed;
      auto predicate = [this] { return this->signaled(); };
  #if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID  // Bionic: no robust mutexes
-@@ -342,7 +616,7 @@ class PosixConditionBase {
+@@ -342,7 +624,7 @@ class PosixConditionBase {
        return std::make_pair(result, 0);
      }
  
@@ -3682,7 +3737,7 @@ index ccda0027..fdd6925e 100644
      // Registered before the handles are checked: a signal from then on bumps the epoch.
      struct Registration {
        std::vector<PosixConditionBase*>& handles;
-@@ -360,7 +634,7 @@ class PosixConditionBase {
+@@ -360,7 +642,7 @@ class PosixConditionBase {
                          : start_time + timeout;
  
      while (true) {
@@ -3691,7 +3746,7 @@ index ccda0027..fdd6925e 100644
        // Read before the handles are checked: a signal after the check changes it.
        uint32_t seen_epoch = multi_wait_epoch_.load(std::memory_order_seq_cst);
  #endif
-@@ -439,16 +713,22 @@ class PosixConditionBase {
+@@ -439,16 +721,22 @@ class PosixConditionBase {
          return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
        }
  
@@ -3717,7 +3772,7 @@ index ccda0027..fdd6925e 100644
          multi_waiters_.fetch_sub(1, std::memory_order_seq_cst);
        }
  #else
-@@ -485,13 +765,32 @@ template <>
+@@ -485,13 +773,32 @@ template <>
  class PosixCondition<Event> : public PosixConditionBase {
   public:
    PosixCondition(bool manual_reset, bool initial_state)
@@ -3754,7 +3809,7 @@ index ccda0027..fdd6925e 100644
      NotifyMultiWaiters();
      return true;
    }
-@@ -516,30 +815,43 @@ template <>
+@@ -516,30 +823,43 @@ template <>
  class PosixCondition<Semaphore> : public PosixConditionBase {
   public:
    PosixCondition(uint32_t initial_count, uint32_t maximum_count)
@@ -3810,7 +3865,7 @@ index ccda0027..fdd6925e 100644
    uint32_t count_;
    const uint32_t maximum_count_;
  };
-@@ -701,6 +1013,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -701,6 +1021,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
        pthread_attr_destroy(&attr);
        return false;
      }
@@ -3820,7 +3875,7 @@ index ccda0027..fdd6925e 100644
      if (params.initial_priority != 0) {
        sched_param sched{};
        sched.sched_priority = params.initial_priority + 1;
-@@ -713,6 +1028,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -713,6 +1036,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
          return false;
        }
      }
@@ -3828,7 +3883,7 @@ index ccda0027..fdd6925e 100644
      if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
        pthread_attr_destroy(&attr);
        return false;
-@@ -734,6 +1050,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -734,6 +1058,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
  #else
      sem_init(&suspend_sem_, 0, 0);
  #endif
@@ -3840,7 +3895,7 @@ index ccda0027..fdd6925e 100644
  #if REX_PLATFORM_ANDROID
      android_pre_api_26_name_[0] = '\0';
  #endif
-@@ -743,6 +1064,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -743,6 +1072,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
      // Match Canary/Edge behavior.
      // Force-cancel/join from the condition destructor can self-join/crash
      // depending on shutdown ordering, so threads must be stopped explicitly.
@@ -3852,7 +3907,7 @@ index ccda0027..fdd6925e 100644
    }
  
    bool Signal() override { return true; }
-@@ -764,6 +1090,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -764,6 +1098,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
          std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
          rex::string::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
        }
@@ -3862,7 +3917,7 @@ index ccda0027..fdd6925e 100644
  #else
        if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
          assert_always();
-@@ -777,7 +1106,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -777,7 +1114,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
      WaitStarted();
      std::unique_lock<std::mutex> lock(state_mutex_);
      if (state_ != State::kUninitialized && state_ != State::kFinished) {
@@ -3874,7 +3929,7 @@ index ccda0027..fdd6925e 100644
        // macOS pthread_setname_np() only names the calling thread.
        if (pthread_equal(thread_, pthread_self())) {
          pthread_setname_np(std::string(name).c_str());
-@@ -802,7 +1134,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -802,7 +1142,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
    }
  #endif
  
@@ -3888,7 +3943,7 @@ index ccda0027..fdd6925e 100644
    uint32_t system_id() const { return static_cast<uint32_t>(pthread_mach_thread_np(thread_)); }
  #else
    uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
-@@ -810,7 +1147,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -810,7 +1155,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    uint64_t affinity_mask() {
      WaitStarted();
@@ -3904,7 +3959,7 @@ index ccda0027..fdd6925e 100644
      // macOS doesn't expose Linux-style pthread affinity masks; report every
      // logical processor as available.
      auto cpu_count = std::min<uint32_t>(logical_processor_count(), 64);
-@@ -841,7 +1185,29 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -841,7 +1193,29 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    void set_affinity_mask(uint64_t mask) {
      WaitStarted();
@@ -3935,7 +3990,7 @@ index ccda0027..fdd6925e 100644
      // macOS doesn't expose Linux-style pthread affinity masks; keep this a
      // no-op so higher layers can build and run.
      (void)mask;
-@@ -865,6 +1231,27 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -865,6 +1239,27 @@ class PosixCondition<Thread> : public PosixConditionBase {
  #endif
    }
  
@@ -3963,7 +4018,7 @@ index ccda0027..fdd6925e 100644
    int priority() {
      WaitStarted();
      int policy;
-@@ -896,6 +1283,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -896,6 +1291,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
        }
      }
    }
@@ -3971,7 +4026,7 @@ index ccda0027..fdd6925e 100644
  
    void QueueUserCallback(std::function<void()> callback) {
      WaitStarted();
-@@ -914,7 +1302,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -914,7 +1310,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
        return;
      }
  
@@ -3983,7 +4038,7 @@ index ccda0027..fdd6925e 100644
      // macOS has no sigqueue/pthread_sigqueue; pthread_kill delivers the signal
      // without the sigval payload.
      int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
-@@ -968,6 +1359,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -968,6 +1367,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
        *out_previous_suspend_count = suspend_count_;
      }
      --suspend_count_;
@@ -3997,7 +4052,7 @@ index ccda0027..fdd6925e 100644
      if (suspend_count_ == 0 && state_ == State::kSuspended) {
        state_ = State::kRunning;
        // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
-@@ -997,8 +1395,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -997,8 +1403,22 @@ class PosixCondition<Thread> : public PosixConditionBase {
        return true;
      }
  
@@ -4020,7 +4075,7 @@ index ccda0027..fdd6925e 100644
    }
  
    void Terminate(int exit_code) {
-@@ -1030,7 +1442,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1030,7 +1450,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
      if (is_current_thread) {
        pthread_exit(reinterpret_cast<void*>(exit_code));
      } else {
@@ -4033,7 +4088,7 @@ index ccda0027..fdd6925e 100644
        if (pthread_kill(thread_, GetSystemSignal(SignalType::kThreadTerminate)) != 0) {
          assert_always();
        }
-@@ -1073,6 +1489,18 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1073,6 +1497,18 @@ class PosixCondition<Thread> : public PosixConditionBase {
      sem_destroy(&suspend_sem_);
  #endif
    }
@@ -4052,7 +4107,26 @@ index ccda0027..fdd6925e 100644
    pthread_t thread_;
    bool signaled_;
    int exit_code_;
-@@ -1446,7 +1874,7 @@ class PosixThread : public PosixConditionHandle<Thread> {
+@@ -1153,11 +1589,15 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
+   if (deadline == std::chrono::steady_clock::time_point::max()) {
+     return kAlertablePollSlice;
+   }
+-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+-      deadline - std::chrono::steady_clock::now());
+-  if (remaining <= std::chrono::milliseconds::zero()) {
++  const auto left = deadline - std::chrono::steady_clock::now();
++  if (left <= std::chrono::steady_clock::duration::zero()) {
+     return std::chrono::milliseconds::zero();
+   }
++  // Rounded up: a wait of 0 ms does not block, so rounding down turned the last partial
++  // millisecond of every timed alertable wait (and all of a 1 ms one) into a busy loop.
++  const auto remaining = REXCVAR_GET(posix_alertable_sleep)
++                             ? std::chrono::ceil<std::chrono::milliseconds>(left)
++                             : std::chrono::duration_cast<std::chrono::milliseconds>(left);
+   return std::min(remaining, kAlertablePollSlice);
+ }
+ 
+@@ -1446,7 +1886,7 @@ class PosixThread : public PosixConditionHandle<Thread> {
  thread_local PosixThread* current_thread_ = nullptr;
  
  void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
@@ -4061,7 +4135,7 @@ index ccda0027..fdd6925e 100644
    if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr) != 0) {
      assert_always();
    }
-@@ -1488,6 +1916,14 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1488,6 +1928,14 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
  
    current_thread_ = thread;
    current_thread_condition_ = &thread->handle_;
@@ -4076,7 +4150,7 @@ index ccda0027..fdd6925e 100644
    {
      std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
      thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
-@@ -1514,6 +1950,9 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1514,6 +1962,9 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
      std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
      thread->handle_.state_ = State::kFinished;
    }
@@ -4086,7 +4160,7 @@ index ccda0027..fdd6925e 100644
  
    {
      std::unique_lock<std::mutex> lock(thread->handle_.mutex_);
-@@ -1581,7 +2020,9 @@ void Thread::Exit(int exit_code) {
+@@ -1581,7 +2032,9 @@ void Thread::Exit(int exit_code) {
  }
  
  void set_current_thread_name(const std::string_view name) {
@@ -4097,7 +4171,7 @@ index ccda0027..fdd6925e 100644
    pthread_setname_np(std::string(name).c_str());
  #else
    pthread_setname_np(pthread_self(), std::string(name).c_str());
-@@ -1593,6 +2034,7 @@ void set_current_thread_name(const std::string_view name) {
+@@ -1593,6 +2046,7 @@ void set_current_thread_name(const std::string_view name) {
  #endif
  }
  
@@ -4105,7 +4179,7 @@ index ccda0027..fdd6925e 100644
  static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
    switch (GetSystemSignalType(signal)) {
      case SignalType::kThreadSuspend: {
-@@ -1614,5 +2056,6 @@ static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
+@@ -1614,5 +2068,6 @@ static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
        assert_always();
    }
  }
@@ -5009,6 +5083,45 @@ index ff4ba639..7ee3a228 100644
    heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
                                           enable_invalidation_notifications, enable_data_providers);
    heaps_.vC0000000.EnableAccessCallbacks(physical_address, length,
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index 145de50a..df420cd7 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -454,21 +454,28 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+   // We identify this by setting wait_list_flink to a magic value. When set,
+   // wait_list_blink will hold a handle to our object.
+ 
+-  auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+-
+   auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+ 
++  // Already initialized: the common case (every KeSetEvent / KeWaitForSingleObject /
++  // KeReleaseSemaphore). No global lock here: StashHandle publishes the handle before the
++  // signature, and LookupObject takes the object table's lock itself. Taking the global lock
++  // around it made every kernel call lock the (contended) recursive mutex twice.
++  if (header->wait_list_flink == kXObjSignature) {
++    std::atomic_thread_fence(std::memory_order_acquire);
++    uint32_t handle = header->wait_list_blink;
++    return kernel_state->object_table()->LookupObject<XObject>(handle);
++  }
++
++  auto global_lock = rex::thread::global_critical_region::AcquireDirect();
++
+   if (as_type == -1) {
+     as_type = header->type;
+   }
+ 
+   if (header->wait_list_flink == kXObjSignature) {
+-    // Already initialized.
+-    // TODO: assert if the type of the object != as_type
++    // Initialized by another thread while we waited for the lock.
+     uint32_t handle = header->wait_list_blink;
+     auto object = kernel_state->object_table()->LookupObject<XObject>(handle);
+-
+-    // TODO(benvanik): assert nothing has been changed in the struct.
+     return object;
+   } else {
+     // First use, create new.
 diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
 index 2d13ac89..5dfc9823 100644
 --- a/src/system/xsocket.cpp

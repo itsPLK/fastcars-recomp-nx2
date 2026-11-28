@@ -12,6 +12,8 @@ Not released yet: on `main`, for the next version.
   looping its animation with no way to move.
 - **Guards against two rare crashes:** one when a mission fails, and a race between the game's
   threads that could hand out the same block of memory twice.
+- **Less CPU use while playing:** a thread that waited by checking the clock in a loop now sleeps,
+  and the audio no longer wakes a thread for nothing.
 
 Known issues: frame generation can show slight artefacts on fast edges, and the car's shadow can
 shimmer a little.
